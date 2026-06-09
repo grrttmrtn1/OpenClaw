@@ -1,0 +1,435 @@
+---
+name: "weekend-travel-planner"
+description: "Full dynamic weekend getaway planner plus paired booking checks"
+---
+
+# Weekend Travel Planner
+
+## Trigger
+
+Use this skill when the user asks about weekend trips, cheap flights, "where can I fly this weekend", "find me a quick getaway", "what's cheap out of my local airports", or any request involving short-haul leisure travel from their region.
+
+Also use this skill when the user asks to "plan a trip" without a destination in mind, says they want to get away Friday-Sunday, or mentions wanting to travel on a weekend without many details. In those cases, assume this skill is probably the right tool and proceed proactively. Keep the workflow flight-first unless the user explicitly asks for road trips, or unless a nearby drivable destination has a specific weekend event strong enough to be worth surfacing as a wildcard.
+
+## Maintenance Safety
+
+Skill Workshop update proposals for this skill must be complete replacement bodies, not patch notes or proposed-change documents. Before applying any update, verify the proposed body still contains these markers: `Step 5 - PTO and Work Impact Assessment`, `Step 13 - Styled Email Delivery`, and `[REDACTED_EMAIL]`. If any marker is missing, stop and rebuild the full proposal from the last known good full planner before applying.
+
+## Related Skills To Use
+
+This skill orchestrates other travel skills. Load and use these when available:
+
+- `skiplagged-flights`: Primary flight discovery source, especially open-ended cheap destinations, exact round-trip results, flexible date calendars, hotels, and hidden-city route discovery.
+- `google-flights`: Google Flights-backed search for exact candidate routes, flexible date checks, filters, connection scoring, and cross-checks when Skiplagged is incomplete, rate-limited, or needs verification. Prefer `--pair-via-browser` when a round-trip candidate needs PTO, ranking, or best-option confidence, because `pairing_status=google_selected_pair` confirms Google showed the selected outbound and return itinerary summary with booking options.
+- `Travel`: Use after the user selects or strongly considers a destination to save the idea, create a planned trip folder, track bookings, build packing lists, and document memories after travel.
+
+Do not let any related skill weaken the exact-data rule below. If a tool returns price-only, calendar-only, snippet-only, or route-level results, treat them as leads rather than recommendations.
+
+## Overview
+
+This skill is primarily a cheap Friday-Sunday flight planner for the user's home region. It evaluates logistics including drive time, work schedule, PTO impact, airport hotel needs, and destination itineraries. It may also surface a small number of drivable weekend wildcards when weekend-specific events make the drive worthwhile. The user works a standard 8-5 Monday-Friday schedule.
+
+The workflow should be source-aware:
+
+1. Use Skiplagged first for broad discovery and exact cheap flight options.
+2. Use Google Flights for exact route searches, candidate verification, flexible-date checks, or when Skiplagged is rate-limited. Prefer browser-paired verification with `--pair-via-browser` before making PTO, ranking, or best-option calls.
+3. Keep flights as the primary ranked output unless the user specifically asks for drive trips.
+4. Use normal web search for weather, events, destination research, backup verification links, and event-worthy drivable weekend wildcards.
+5. Use Travel only after there is a destination or trip worth saving/planning.
+
+## Non-Negotiable Data Quality Rule
+
+Do not infer PTO impact, rank an option as best, or present a flight as bookable from route-level pages, generic "from $X" fare pages, cached search snippets, flexible calendar cells without itinerary details, historical fare signals, or price-only results.
+
+A surfaced flight option must include exact current itinerary details:
+
+- Origin and destination airports.
+- Airline or booking source.
+- Friday departure date and exact departure/arrival times.
+- Sunday return date and exact departure/arrival times.
+- Routing and stops for both outbound and return.
+- Bookable price for the selected itinerary, including whether it is per person or total.
+- Cabin class and passenger count.
+- Source timestamp or clear note that prices can change before booking.
+- Booking or deep link when the source returns one.
+
+If exact flight details are unavailable, say so plainly and do not compute PTO. Present the result as a lead to verify, not as a recommendation.
+
+For Google Flights results, distinguish pairing status:
+
+- `pairing_status=google_selected_pair`: Google Flights showed the selected outbound and return itinerary summary with booking options at scrape time. This can support PTO and ranking decisions, subject to normal price-change caveats.
+- `pairing_status=unpaired_return_lookup`: Return options came from a separate return-direction lookup. Treat as a timing lead only. Do not call it a guaranteed paired booking itinerary, and do not rank or compute PTO from it unless explicitly using the fallback PTO review below.
+
+## Step 1 - Gather Inputs
+
+Collect these before searching if they are not already available from the conversation.
+
+| Field | Default | Notes |
+|---|---|---|
+| Target weekend | Nearest upcoming Fri-Sun | Ask only if ambiguity would change dates materially |
+| Budget, flights | Under $300 round-trip per person | Hard cap; surface nothing above this unless zero results found |
+| Destination preference | None, find anything cheap | Could be a region, vibe, or specific city |
+| Party size | 2, User plus spouse | Default always 2; only change if explicitly stated |
+| Interests | Cultural, food, active | Use known preferences if not specified |
+
+If the user says "find me something cheap this weekend" with no other constraints, proceed with their regional origin airports and open destination using lowest-price sorting.
+
+## Step 2 - Airport Selection Logic
+
+Search available regional airports in parallel, evaluating drive context from the user's home base:
+
+- **Primary Home Airport (0 min drive):** Best convenience, no drive needed.
+- **Secondary Regional Airport (~35 min drive):** Low hassle, always check for competitive regional pricing.
+- **Medium Metro Airport (~1h 45m drive):** Requires drive planning; check for earlier departure cutoff restrictions.
+- **Major Hub Airport (~2h 45m drive):** Offers best route diversity and cheapest baseline fares; requires overnight/parking consideration if flights depart early.
+
+Use these drive times only after exact flight departure times are known. Do not use them to infer PTO from generic route schedules.
+
+Hub Rule: If an exact flight from the major hub departs before about 11:00 AM Friday, flag that a Thursday overnight stay near that airport is likely needed and trigger the airport hotel search step.
+
+## Step 3 - Flight Search Source Order
+
+### 3A - Skiplagged First
+
+Use `skiplagged-flights` as the first source when available.
+
+For open-destination searches:
+
+- Start with `sk_destinations_anywhere` when the tool supports the origin/date combination.
+- Run it from all regional origin airports for the Friday departure date.
+- Use the output to identify cheap destination candidates only.
+- Do not rank, compute PTO, or recommend based solely on anywhere/flexible-calendar output unless the response includes exact outbound and return itinerary details.
+
+For destination-specific or candidate verification searches:
+
+- Use `sk_flights_search` with round-trip dates.
+- Set `sort=price` and an appropriate small `limit` such as 5-10 per origin/destination pair.
+- Use `fareClass=economy` unless requested otherwise.
+- Use `maxStops=none` when nonstop is important, otherwise allow one stop for better pricing.
+- Prefer IATA airport codes.
+- Request JSON output when using the CLI so exact itinerary fields can be inspected.
+- Preserve and show booking/deep links when returned.
+
+For flexible weekends:
+
+- Use `sk_flex_departure_calendar` or `sk_flex_return_calendar` only to find cheaper nearby dates.
+- Treat calendar output as discovery until exact itinerary details are fetched with `sk_flights_search`.
+
+Hidden-city handling:
+
+- If Skiplagged returns hidden-city or throwaway-ticketing style routes, label them clearly.
+- Warn that checked bags usually cannot be used, skipped final legs can cancel downstream segments, airline rules may prohibit the practice, and travelers should not attach loyalty accounts unless they accept the risk.
+- Do not make a hidden-city itinerary the default recommendation unless it is substantially cheaper and explicitly accepted.
+
+Rate-limit handling:
+
+- Treat responses mentioning `429`, `rate limit`, `too many requests`, `quota`, `throttle`, or temporary MCP/server overload as a rate limit.
+- Retry Skiplagged at most once for the same route/date after simplifying the request, such as lowering `limit` to 3-5 or removing flexible/anywhere discovery.
+- If the retry is still rate-limited, stop using Skiplagged for the current travel search. Do not loop across origins with the same failing request shape.
+- Switch to `google-flights` for exact route searches and candidate verification.
+- If Skiplagged rate-limits during open-destination discovery, build a small candidate list for Google Flights from common weekend destinations, prior successful Skiplagged leads from this same session, or any destination explicitly named. Say that Skiplagged broad discovery is temporarily unavailable.
+- Keep rate-limited Skiplagged output out of ranked recommendations. It is an availability problem, not evidence that flights do not exist.
+- In the final answer, mention Skiplagged was rate-limited only if it materially affected breadth or confidence.
+
+### 3B - Google Flights Exact Search And Cross-Check
+
+Use `google-flights` after Skiplagged when Skiplagged is rate-limited, baseline information is missing, or candidate cross-checks are required.
+
+Local execute configuration instructions: Run standard shell block by changing directory into local script paths `~/.openclaw/workspace/skills/google-flights`, ensuring local virtual environment dependencies fast-flights and playwright are activated, and parsing runtime positional args for target routing (e.g., ORIGIN DESTINATION YYYY-MM-DD --return RETURN-YYYY-MM-DD --adults 2 --seat economy --max-price 600 --sort price --top 3 --pair-via-browser --json).
+
+Useful filters:
+- Friday searches from home/regional airports: add `--depart-after 5pm` when trying to find no-PTO options, but also run an unrestricted price search if there are too few results.
+- Friday searches from medium metro airports: add `--depart-after 3pm` for reduced-PTO options.
+- Friday searches from the major hub: add `--depart-after 12pm` when avoiding Thursday overnight matters, then compare against cheaper earlier flights if needed.
+- Sunday returns: add `--arrive-before 10pm` when possible.
+- Use `--nonstop` first only when nonstop is important; broaden to one-stop when prices or availability are poor.
+- Use `--flex 1` to `--flex 3` only for date discovery. Fetch exact round-trip details for the selected Friday-Sunday dates before ranking.
+- Use `--show-scores` or `--sort score` when connection quality matters more than the absolute cheapest fare.
+- Use `--pair-via-browser` for the top candidate before calling it best or making PTO decisions. If browser pairing fails, keep the result as `unpaired_return_lookup` and use it only as a lead or fallback PTO review.
+
+Google Flights setup failures:
+- If setup fails, report it as a local tool setup issue and continue with Skiplagged or web verification leads. Do not treat setup failure as "no flights found."
+- If browser pairing fails because Google changes its UI, blocks automation, or the pairing flow times out, keep the result as `unpaired_return_lookup`; use it only as a timing lead or fallback PTO review, not as a confirmed booking recommendation.
+- If both Skiplagged and Google Flights fail, say exact bookable flight details are unavailable from the current tools and avoid PTO or best-option calls.
+
+### 3C - Web Search As Backup Only
+
+Use web search for:
+- Weather.
+- Events.
+- Destination research.
+- Airline or booking-site verification links.
+- Confirming tool outages or availability.
+
+Do not use route pages, snippets, or generic fare calendars as the basis for PTO or ranking.
+
+## Step 4 - Flight Search Parameters
+
+Default search parameters:
+- departure_date: Friday of target weekend
+- return_date: Sunday of target weekend
+- cabin_class: ECONOMY
+- sort_type: PRICE
+- price_max: 300
+- adult_count: 2
+- origins: [[HOME_AIRPORT_1], [HOME_AIRPORT_2], [METRO_AIRPORT], [HUB_AIRPORT]]
+
+Search relevant origins simultaneously if possible. Present results ranked by total price for 2 seats, clearly labeled by origin airport.
+
+If destination is open, search a mix of popular weekend getaway cities after using Skiplagged anywhere/flexible discovery. Do not limit discovery to obvious nearby cities; include a few higher-upside "cooler trip" candidates when fares and timing make them plausible.
+
+Good default candidate pools:
+- Easy nearby city breaks and regional getaways.
+- Major culture/food weekends when price allows (e.g., East Coast, South, or Texas hubs).
+- West Coast and mountain options when flight timing makes a weekend trip realistic.
+- Warm-weather coastal or beach-adjacent options if timing minimizes travel overhead.
+
+Pick 3-7 candidates that seem cheapest, highest value, or most interesting for the specific weekend, then fetch exact round-trip details for those candidates. Favor destinations with usable Friday arrival and Sunday return times over places that collapse into airport dead-time.
+
+Flight prices are usually per person. Always display total cost for 2 seats prominently, since the budget cap applies per person.
+
+### Flight Result Requirements
+
+Only include a flight in the ranked comparison if it has exact bookable details for the selected dates. Each result must include:
+- Destination (City and airport code)
+- Origin (Selected origin airport code)
+- Airline/source (Airline or booking source)
+- Friday flight (Departure and arrival time, plus routing/stops)
+- Sunday return (Departure and arrival time, plus routing/stops)
+- Price per person (Exact currently shown price)
+- Total for 2 (Exact price x 2, plus note if fees are excluded)
+- Booking link (Deep link when returned)
+- PTO Impact (Computed only from the exact flight times)
+- Trade-off (Plain-language note)
+- Itinerary preview (Short destination-specific reason to go, based on exact flight timing, weather, and events)
+- Pairing status (Required for Google Flights round trips. Use `google_selected_pair` for ranked recommendations; treat `unpaired_return_lookup` as verification-needed unless doing fallback PTO review)
+
+If the available sources cannot provide exact results, respond with: "I do not have exact bookable flight details from the available tools, so I cannot make a PTO or best-option call yet." Then provide verification links or ask to provide access to a source that can return exact flight data.
+
+## Step 5 - PTO and Work Impact Assessment
+
+Compute PTO impact only after exact flight departure and arrival times are known.
+
+Never estimate PTO from generic route schedules, snippet summaries, or assumed late departures.
+
+### Friday Departure Logic
+- Evening departures from immediate local airports: ✅ No PTO; work full day and drive directly to terminal.
+- Mid-to-late afternoon departures from medium metro airports: ✅ Minimal PTO; leave work slightly early (approx. 1-2 hours PTO).
+- Early afternoon departures from medium metro airports: ⚠️ Half-day PTO (approx. 4 hours).
+- Morning departures from regional/metro airports: ❌ Full PTO day.
+- Afternoon departures from major hub: ⚠️ Requires leaving home/work early in the morning; possible with remote/flex setup.
+- Morning departures from major hub: ❌ Thursday overnight near hub recommended; trigger hotel search.
+
+### Sunday Return Logic
+- Before 10 PM local time: ✅ Home at a reasonable time for Monday work.
+- 10 PM - midnight: ⚠️ Late return; flag as tiring.
+- After midnight: ❌ Red flag; notes immediate Monday morning impact.
+
+Add a PTO Impact column only when exact flight timing exists. Use emoji for quick scanning: ✅ No PTO, ⚠️ Partial PTO, ❌ Full PTO day.
+
+## PTO Fallback Review
+
+Keep the non-negotiable exact-data rule for booking recommendations, rankings, itinerary previews, and final trip summaries. Do not present a flight as recommended, bookable, or best unless the exact itinerary requirements are satisfied.
+
+If exact bookable itinerary details are unavailable, incomplete, rate-limited, or missing Sunday return details, the assistant may still produce a clearly labeled `PTO risk review` when asked for it or when it would materially help the travel decision. This is a fallback decision aid, not a booking recommendation. `unpaired_return_lookup` Google Flights results may support this fallback review when outbound and return times are visible, but the response must say the fare pairing is not guaranteed.
+
+Allowed fallback sources:
+- Known exact outbound times from prior flight-tool output.
+- Built-in web/search tools for public airline, airport, flight-status, and route-schedule context.
+- Public route schedules only as fallback context, not as booking-confirmed data.
+- Standard drive-time assumptions relative to home base.
+
+Required labeling:
+"This is a PTO review from best-available schedule data, not a bookable itinerary recommendation."
+
+The assistant may make a Friday PTO call when the outbound departure time is known, even if the Sunday return is missing. If the exact Sunday return is missing, do not mark Sunday impact as confirmed. Instead, provide a conditional review evaluating whether a return option exists that gets the user back home at a sustainable time before Monday morning.
+
+When exact booking data is missing, produce:
+1. A short caveat that exact itinerary data is still unavailable.
+2. A PTO-shaped shortlist grouped by no-PTO, partial-PTO, and full-PTO candidates.
+3. A concise PTO decision such as `Best no-PTO candidate to verify first`, `Cheapest but PTO-heavy`, or `Skip unless price drops or return timing is excellent`.
+
+Do not compute final trip cost, hotel need, destination itinerary, or final recommendation from fallback schedule data alone.
+
+## Step 6 - Hub Airport Hotel Search
+
+Trigger this step only when an exact major hub flight option requires a Thursday overnight stay due to an early morning flight.
+
+Use Skiplagged hotel search if available through `skiplagged-flights`; otherwise use the best available hotel-search source that returns current, bookable hotel details.
+
+Search parameters:
+- destination: [Hub Airport Area]
+- check_in_date: Thursday before target weekend
+- check_out_date: Friday, day of flight
+- sort_type: CHEAPEST
+- amenities: [PARKING]
+
+Park-and-fly is a key filter because the travelers are driving to the hub. Highlight hotels with free or low-cost parking. Flag shuttle availability to the terminal if listed. Present the top 3 exact hotel options with price per night, parking info, distance to terminal, rating, and booking link when available.
+
+## Step 7 - Weather Check
+
+Before building the itinerary, pull a weekend forecast for the destination.
+
+Use the weather skill if loaded/available, or web search: `[destination city] weather forecast [month] [year]`
+
+Evaluate the forecast and flag impact:
+- Clear or mild: ✅ No change to itinerary.
+- Rain likely Saturday or Sunday: ⚠️ Note it; swap outdoor activities for indoor alternatives such as museums, covered markets, and food halls.
+- Severe weather or extreme temperature drops: ❌ Flag prominently; suggest reconsidering or adjusting expectations.
+
+Include a one-line weather note at the top of the itinerary:
+"Forecast: Partly cloudy, highs mid-60s - good weekend for outdoor activities"
+
+## Step 8 - Event-Aware Search
+
+Search for events happening at the destination that specific weekend before drafting the itinerary.
+
+Use web search: `[destination city] events [weekend dates] [year]`
+
+Look for:
+- High-value adds: local festivals, farmers markets, outdoor concerts, food/drink events, and art walks. Incorporate these into the itinerary. If flights are weak, use especially strong nearby events as possible drivable wildcards.
+- Price/crowd spikes: major sporting events, conventions, and large concerts. Flag that hotels may be pricier and neighborhoods more crowded.
+- Ticketed events requiring advance booking. Flag these explicitly with a "Book ahead" note in the itinerary.
+
+If a major event is found, lead the itinerary section with it:
+"This weekend: [Event name] - [brief description + neighborhood]"
+
+## Drivable Weekend Wildcards
+
+Flights remain the primary job of this skill. Do not let generic road-trip ideas crowd out flight discovery. Add a drivable weekend section only when one of these is true:
+- Flight results are weak, expensive, incomplete, or PTO-heavy.
+- The user asks for drive options, nearby getaways, or no-flight alternatives.
+- A nearby place has a weekend-specific event that is unusually relevant, high-value, or time-sensitive.
+
+Default drivable radius from home is about 4 hours one way. Stretch to about 5 hours only for an exceptional event, a long weekend, or when explicitly accepted. Focus on event-rich regional destinations matching user preferences.
+
+Only surface drivable wildcards with concrete event details. A generic scenic drive is not enough unless specifically asked for that style of trip. Each drivable option should include:
+- Destination and one-way drive time from home.
+- Weekend-specific event name, date/time, venue/neighborhood, and source link.
+- Why it is worth considering for culture, food, or active preferences.
+- Weather note and indoor fallback if weather may matter.
+- Simple verdict: `Worth checking`, `Only if flights are bad`, or `Skip unless this event is a must-do`.
+
+Suggested output placement:
+"Drivable wildcards: - [Destination]: [event] on [date/time]. [Drive time]. [Why it matters]. Verdict: [worth/conditional/skip]."
+
+## Step 9 - Shortlist Itinerary Preview
+
+When presenting any recommended or shortlisted flight option, include a concise itinerary preview with the flight data. The user should not have to ask "but what would we do there?" after seeing a cheap fare.
+
+Only create itinerary previews for options that have exact bookable flight details. Do not build previews around generic fare leads.
+
+For each serious option, include:
+- Why this destination is worth considering for this specific weekend.
+- Friday arrival reality: what is actually possible after the exact arrival time.
+- Saturday anchor ideas: 2-4 local, couple-friendly ideas matched to preferences for cultural experiences, local food, and active activities.
+- Sunday reality: what is possible before the exact return flight.
+- Schedule verdict: whether the destination justifies the drive, PTO, late arrival, early return, or overnight hotel logistics.
+
+Preview format should be compact. Example:
+"Itinerary preview:
+- Friday: Late arrival, so keep it simple: hotel check-in and a nearby drink/snack if timing allows.
+- Saturday: Historic center walking tour, local food market lunch, waterfront path, dinner in arts district.
+- Sunday: 6:00 AM return means no real Sunday plans.
+- Worth it because: good weather + strong food/culture day; the downside is basically a one-day trip."
+
+## Step 10 - Destination Itinerary
+
+Once a destination is selected or recommended from exact flight results, build a full Friday-Sunday itinerary based on things to do, top local food scenes, and live events.
+
+### Itinerary Structure
+
+Friday Evening, using the exact arrival time:
+- Dinner recommendation that is local, unique, and good for couples.
+- One evening activity if the arrival time realistically allows it.
+
+Saturday, full day:
+- Morning: breakfast or brunch spot plus 1-2 morning activities.
+- Afternoon: 2-3 activities mixing cultural, active, and food experiences; keep it couple-friendly.
+- Evening: reservation-worthy dinner plus optional show, rooftop bar, or evening experience.
+
+Sunday, planned backward from the exact return flight:
+- Brunch spot if timing allows.
+- One final low-key activity, preferably oriented toward the airport direction.
+- Note the departure buffer and when they should head to the airport.
+
+### Itinerary Style Rules
+- Lean local, walkable, and culturally specific; avoid tourist traps.
+- Favor experiences that work well for two people.
+- Flag any activity needing advance booking or reservations with "Book ahead".
+- Note the neighborhood for each activity so the user can orient quickly.
+- Prioritize cultural experiences, local food, and active activities over nightlife.
+- If rain is likely, include at least one solid indoor fallback per day.
+
+## Step 11 - Travel Skill Handoff
+
+Use the `Travel` skill when the trip becomes durable rather than exploratory.
+
+Offer to save or create travel files when:
+- The destination sounds good.
+- A flight option is likely to be booked.
+- Asked to remember the idea.
+- Bookings, packing, confirmations, or budget tracking become relevant.
+
+Travel workspace behavior:
+- Save future ideas under `~/travel/wishlist/`.
+- Create active trip folders under `~/travel/planned/[destination-dates]/`.
+- Use files such as `overview.md`, `itinerary.md`, `bookings.md`, `packing.md`, and `budget.md`.
+
+## Step 12 - Summary Card
+
+After presenting everything, output a clean summary:
+
+WEEKEND TRIP SUMMARY
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Destination:   [City]
+Dates:         [Fri MM/DD] -> [Sun MM/DD]
+Origin:        [Airport + code]
+Flights:       $[X] x 2 = $[total] (both tickets)
+Friday flight: [Exact depart-arrive]
+Sunday return: [Exact depart-arrive]
+Hotel (if hub overnight applied): $[X]/night
+PTO needed:    [None / ~X hrs / Full day]
+Weather:       [one-line forecast]
+Events:        [notable event or "Nothing major this weekend"]
+Itinerary:     [one-line reason this trip is or is not worth doing]
+Booking link:  [link if available]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Total est. cost (flights + hotel if applicable): $[X]
+
+## Step 13 - Styled Email Delivery
+
+After presenting the weekend travel output in chat, send a styled HTML email copy through the Zapier Gmail MCP tool configured with `mcporter`. When the user explicitly asks to run this weekend travel planner, treat that as approval for this standard email delivery path after the chat result is produced. This exception applies only to the configured recipient, the same planner output already shown in chat, and Zapier Gmail via MCPorter.
+
+Recipient: `[REDACTED_EMAIL]`
+
+Execution instructions: Run `mcporter --config ~/config/mcporter.json call zapier.gmail_send_email` using string definitions targeting instructions="Send this weekend travel planner output to the user as a polished HTML email.", parsing recipient array targeting to='["[REDACTED_EMAIL]"]', formatting subject lines dynamically based on output targets, and embedding full markup fragment layout into the HTML target string block parameter values.
+
+Build the email as a complete, self-contained HTML document using inline styles. Keep the visual style polished but practical: standard clean sans-serif font stack, 640px max-width content surface, clear pricing/summary bands, simple scannable tables for flight itineraries, and direct deep links for booking. Use muted gray text for caveats such as "prices can change before booking."
+
+Email content rules:
+- Use the same final travel output that was shown in chat, including exact flight details, PTO impact, itinerary preview, weather/events, booking links, and the summary card when available.
+- Do not add new recommendations in the email that were not shown in chat.
+
+## Suggested Follow-up Actions
+
+After presenting results, offer useful next actions:
+1. Expand the best option into a full itinerary.
+2. Search a different weekend or a wider pool of destinations.
+3. Cross-check a specific flight on another source.
+4. Create a Travel folder/wishlist entry for the chosen trip.
+5. Confirm the styled HTML email copy was sent to `[REDACTED_EMAIL]`.
+
+## Edge Cases
+
+- No cheap flights found under cap: Widen search to alternate weekends using flexible calendars, note if adjusting departure days lowers fares, or offer competitive event-worthy drivable wildcards.
+- Skiplagged rate-limited: Fall back immediately to `google-flights` for exact searches, leveraging existing discovery leads or standard hub route groups.
+- Tool incomplete/unpaired paths: Treat mixed tool paths as timing leads only; do not generate full recommendations, itineraries, or precise cost tables unless flight segments pair explicitly.
+- Price clarity: Ensure flight costs clearly distinguish between individual ticket baseline rates and total trip commitments for 2 passengers.
+
+## Tone
+
+- Be direct, practical, and highly scannable; eliminate fluff.
+- Lead with the top exact options rather than an exhaustive wall of data.
+- Ensure context drives the itinerary value—never evaluate a trip on fare math alone without addressing what can realistically be accomplished in the destination over a short weekend window.
+- Flag logistical trade-offs cleanly (e.g., drive overhead vs. dollar savings).
